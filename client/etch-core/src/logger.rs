@@ -1,3 +1,6 @@
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
 use log::{Log, Metadata, Record, Level, LevelFilter};
 use tokio::sync::mpsc;
 
@@ -15,10 +18,31 @@ const DEFAULT_FILTERS: &[ModuleFilter] = &[
     ModuleFilter { prefix: "html5ever", max_level: Level::Warn },
 ];
 
+/// An error repeating in a loop must not crowd the services out of the event channel they share.
+const MAX_FORWARDED_ERRORS_PER_SEC: u32 = 5;
+
 pub struct ForwardingLogger {
     inner: Box<dyn Log>,
     event_tx: mpsc::Sender<CoreEvent>,
     module_filters: &'static [ModuleFilter],
+    error_window: Mutex<(Instant, u32)>,
+}
+
+impl ForwardingLogger {
+    fn new(inner: Box<dyn Log>, event_tx: mpsc::Sender<CoreEvent>, module_filters: &'static [ModuleFilter]) -> Self {
+        Self { inner, event_tx, module_filters, error_window: Mutex::new((Instant::now(), 0)) }
+    }
+
+    fn may_forward_error(&self) -> bool {
+        let mut window = self.error_window.lock().unwrap_or_else(PoisonError::into_inner);
+        let (start, count) = &mut *window;
+        if start.elapsed() >= Duration::from_secs(1) {
+            *start = Instant::now();
+            *count = 0;
+        }
+        *count += 1;
+        *count <= MAX_FORWARDED_ERRORS_PER_SEC
+    }
 }
 
 impl Log for ForwardingLogger {
@@ -40,7 +64,7 @@ impl Log for ForwardingLogger {
 
         self.inner.log(record);
 
-        if record.level() == Level::Error {
+        if record.level() == Level::Error && self.may_forward_error() {
             let _ = self.event_tx.try_send(CoreEvent::System(SystemEvent::LogError {
                 message: record.args().to_string(),
                 target: record.target().to_string(),
@@ -70,11 +94,7 @@ pub fn init(event_tx: mpsc::Sender<CoreEvent>, backend: Box<dyn Log>) {
         .map(|s| parse_level(&s))
         .unwrap_or(if cfg!(debug_assertions) { LevelFilter::Debug } else { LevelFilter::Info });
 
-    let logger = ForwardingLogger {
-        inner: backend,
-        event_tx,
-        module_filters: DEFAULT_FILTERS,
-    };
+    let logger = ForwardingLogger::new(backend, event_tx, DEFAULT_FILTERS);
 
     log::set_boxed_logger(Box::new(logger))
         .map(|()| log::set_max_level(level))
@@ -135,11 +155,11 @@ mod tests {
     ) -> (ForwardingLogger, LoggedEntries, mpsc::Receiver<CoreEvent>) {
         let logged = Arc::new(Mutex::new(Vec::new()));
         let (tx, rx) = mpsc::channel(8);
-        let logger = ForwardingLogger {
-            inner: Box::new(SpyLog { enabled: inner_enabled, logged: logged.clone() }),
-            event_tx: tx,
-            module_filters: filters,
-        };
+        let logger = ForwardingLogger::new(
+            Box::new(SpyLog { enabled: inner_enabled, logged: logged.clone() }),
+            tx,
+            filters,
+        );
         (logger, logged, rx)
     }
 
@@ -224,6 +244,21 @@ mod tests {
             }
             other => panic!("expected LogError from the html5ever error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn error_burst_reaches_the_backend_but_only_a_few_reach_the_ui() {
+        let (logger, logged, mut rx) = logger_with(true, DEFAULT_FILTERS);
+        for _ in 0..MAX_FORWARDED_ERRORS_PER_SEC + 3 {
+            emit(&logger, Level::Error, "etch_core::x", "again");
+        }
+
+        assert_eq!(logged.lock().unwrap().len(), MAX_FORWARDED_ERRORS_PER_SEC as usize + 3);
+        let mut events = 0;
+        while rx.try_recv().is_ok() {
+            events += 1;
+        }
+        assert_eq!(events, MAX_FORWARDED_ERRORS_PER_SEC);
     }
 
     #[test]

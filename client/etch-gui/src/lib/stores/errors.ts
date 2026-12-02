@@ -9,6 +9,7 @@ export type ErrorEntry = {
 };
 
 // Kept across resets: the errors worth reading explain why the last session ended.
+export const ERROR_LOG_LIMIT = 200;
 export const errorLog = writable<ErrorEntry[]>([]);
 export const toastError = writable<string | null>(null);
 
@@ -30,7 +31,7 @@ export function handleSystemEvent(se: SystemEvent): void {
     if (se.type !== 'LogError') return;
 
     errorLog.update(log => [
-        ...log,
+        ...log.slice(-(ERROR_LOG_LIMIT - 1)),
         {
             message: se.data.message,
             target: se.data.target,

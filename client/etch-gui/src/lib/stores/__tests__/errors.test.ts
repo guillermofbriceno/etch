@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeEach, vi, afterEach } from 'vitest';
 import { get } from 'svelte/store';
-import { errorLog, toastError, showToast, handleSystemEvent } from '../errors';
+import { errorLog, toastError, showToast, handleSystemEvent, ERROR_LOG_LIMIT } from '../errors';
 import { resetStores } from './helpers';
 
 vi.mock('../sfx', () => ({
@@ -115,6 +115,20 @@ describe('handleSystemEvent (errors)', () => {
         expect(log).toHaveLength(3);
         expect(log[0].message).toBe('Error 1');
         expect(log[2].message).toBe('Error 3');
+    });
+
+    it('keeps only the newest errors once the limit is reached', () => {
+        for (let i = 0; i < ERROR_LOG_LIMIT + 5; i++) {
+            handleSystemEvent({
+                type: 'LogError',
+                data: { message: `Error ${i}`, target: 'test' },
+            } as any);
+        }
+
+        const log = get(errorLog);
+        expect(log).toHaveLength(ERROR_LOG_LIMIT);
+        expect(log[0].message).toBe('Error 5');
+        expect(log[log.length - 1].message).toBe(`Error ${ERROR_LOG_LIMIT + 4}`);
     });
 
     it('triggers showToast with the error message', () => {

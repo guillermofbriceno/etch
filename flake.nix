@@ -118,7 +118,7 @@
           fileset = lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./client ./plugin ./shared ];
         };
 
-        cargoHash = "sha256-xdm3K0D8e+lwAIlJSbwRUbNicY20Cj2H0eaTW1ez7RY=";
+        cargoHash = "sha256-Uo/oWt61Fj76lYn3Hqgk8ikMYRcAioRKQV75CbgHWys=";
 
         pnpmDeps = pkgs.fetchPnpmDeps {
           inherit (finalAttrs) pname version src;

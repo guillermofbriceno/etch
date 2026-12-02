@@ -1,26 +1,47 @@
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::path::Path;
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::SampleFormat;
+use cpal::{ErrorKind, SampleFormat};
 use rubato::{Resampler, FixedAsync, PolynomialDegree};
 
+const BUILTIN_SOUNDS: &[(&str, &[u8])] = &[
+    ("mute",              include_bytes!("../../static/sfx/mute.wav")),
+    ("unmute",            include_bytes!("../../static/sfx/unmute.wav")),
+    ("deafen",            include_bytes!("../../static/sfx/deafen.wav")),
+    ("undeafen",          include_bytes!("../../static/sfx/undeafen.wav")),
+    ("server_join",       include_bytes!("../../static/sfx/server_join.wav")),
+    ("server_disconnect", include_bytes!("../../static/sfx/server_disconnect.wav")),
+    ("user_join",         include_bytes!("../../static/sfx/user_join.wav")),
+    ("user_leave",        include_bytes!("../../static/sfx/user_leave.wav")),
+    ("new_notif",         include_bytes!("../../static/sfx/new_notif.wav")),
+];
+
+/// More underruns than this in a second means the device is stuck failing, not glitching under load.
+const MAX_XRUNS_PER_SEC: u32 = 20;
+
 // ---------------------------------------------------------------------------
-// WAV loading — returns interleaved stereo f32 at target_rate
+// WAV loading
 // ---------------------------------------------------------------------------
 
-fn load_wav(bytes: &[u8], target_rate: u32) -> Vec<f32> {
-    let reader = hound::WavReader::new(Cursor::new(bytes))
-        .expect("Failed to parse WAV");
+struct Sound {
+    stereo: Vec<f32>, // interleaved
+    rate: u32,
+}
+
+fn decode_wav(bytes: &[u8]) -> Result<Sound, hound::Error> {
+    let reader = hound::WavReader::new(Cursor::new(bytes))?;
     let spec = reader.spec();
     let src_channels = spec.channels as usize;
 
-    let raw: Vec<f32> = reader
+    let raw = reader
         .into_samples::<i16>()
-        .map(|s| s.expect("Bad WAV sample") as f32 / i16::MAX as f32)
-        .collect();
+        .map(|s| s.map(|s| s as f32 / i16::MAX as f32))
+        .collect::<Result<Vec<f32>, _>>()?;
 
     // Ensure interleaved stereo
     let stereo: Vec<f32> = match src_channels {
@@ -30,16 +51,19 @@ fn load_wav(bytes: &[u8], target_rate: u32) -> Vec<f32> {
             .flat_map(|frame| [frame[0], frame.get(1).copied().unwrap_or(frame[0])])
             .collect(),
     };
+    Ok(Sound { stereo, rate: spec.sample_rate })
+}
 
-    if spec.sample_rate == target_rate {
-        return stereo;
+fn resample(sound: &Sound, target_rate: u32) -> Vec<f32> {
+    if sound.rate == target_rate {
+        return sound.stereo.clone();
     }
 
     // Resample each channel independently, then re-interleave
-    let left: Vec<f32> = stereo.iter().step_by(2).copied().collect();
-    let right: Vec<f32> = stereo.iter().skip(1).step_by(2).copied().collect();
+    let left: Vec<f32> = sound.stereo.iter().step_by(2).copied().collect();
+    let right: Vec<f32> = sound.stereo.iter().skip(1).step_by(2).copied().collect();
 
-    let ratio = target_rate as f64 / spec.sample_rate as f64;
+    let ratio = target_rate as f64 / sound.rate as f64;
     let left_r = resample_channel(&left, ratio);
     let right_r = resample_channel(&right, ratio);
 
@@ -50,9 +74,9 @@ fn load_wav(bytes: &[u8], target_rate: u32) -> Vec<f32> {
         result.push(right_r[i]);
     }
 
-    log::info!(
+    log::debug!(
         "Resampled SFX: {} → {} Hz ({} → {} frames)",
-        spec.sample_rate, target_rate, stereo.len() / 2, len
+        sound.rate, target_rate, sound.stereo.len() / 2, len
     );
     result
 }
@@ -87,20 +111,39 @@ fn resample_channel(samples: &[f32], ratio: f64) -> Vec<f32> {
     output
 }
 
-macro_rules! include_sfx {
-    ($target_rate:expr, $( $name:expr => $path:expr ),+ $(,)?) => {{
-        let mut map = HashMap::new();
-        $(
-            let samples = load_wav(include_bytes!($path), $target_rate);
-            map.insert($name.to_string(), Arc::new(samples));
-        )+
-        map
-    }};
+fn load_sounds(data_dir: &Path) -> HashMap<String, Sound> {
+    let mut sounds: HashMap<String, Sound> = BUILTIN_SOUNDS
+        .iter()
+        .map(|(name, bytes)| {
+            (name.to_string(), decode_wav(bytes).expect("built-in SFX is a valid WAV"))
+        })
+        .collect();
+
+    // Apply user SFX overrides from settings
+    let settings = etch_core::settings::load(data_dir);
+    for (name, path) in &settings.sfx_paths {
+        match std::fs::read(path) {
+            Ok(bytes) => match decode_wav(&bytes) {
+                Ok(sound) => {
+                    log::info!("[sfx] Loaded custom SFX '{name}' from {path}");
+                    sounds.insert(name.clone(), sound);
+                }
+                Err(e) => log::warn!("[sfx] Invalid WAV for '{name}' at {path}, using default: {e}"),
+            },
+            Err(e) => log::warn!("[sfx] Failed to read custom SFX '{name}' from {path}: {e}"),
+        }
+    }
+    sounds
 }
 
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
+
+enum Msg {
+    Play { name: String, volume: f32 },
+    StreamFailed,
+}
 
 struct PlayCmd {
     samples: Arc<Vec<f32>>, // interleaved stereo
@@ -117,16 +160,66 @@ struct ActiveVoice {
 // SfxPlayer — Send + Sync, stored as Tauri managed state
 // ---------------------------------------------------------------------------
 
+/// The output stream lives on its own thread, which drops it when it fails and opens a new
+/// one for the next sound, so a broken audio server costs sounds rather than a restart.
 pub struct SfxPlayer {
-    library: HashMap<String, Arc<Vec<f32>>>,
-    play_tx: std::sync::mpsc::Sender<PlayCmd>,
+    tx: Sender<Msg>,
 }
 
 impl SfxPlayer {
     pub fn new(data_dir: &Path) -> Self {
+        let sounds = load_sounds(data_dir);
+        let (tx, rx) = mpsc::channel();
+        let failed_tx = tx.clone();
+        std::thread::Builder::new()
+            .name("sfx".into())
+            .spawn(move || run(sounds, rx, failed_tx))
+            .expect("Failed to spawn SFX thread");
+        Self { tx }
+    }
+
+    pub fn play(&self, name: &str, volume: f32) {
+        let _ = self.tx.send(Msg::Play {
+            name: name.to_string(),
+            volume: volume.clamp(0.0, 1.0),
+        });
+    }
+}
+
+fn run(sounds: HashMap<String, Sound>, rx: Receiver<Msg>, failed_tx: Sender<Msg>) {
+    let open = || {
+        Output::open(&sounds, failed_tx.clone())
+            .map_err(|e| log::warn!("[sfx] Could not open audio output: {e}"))
+            .ok()
+    };
+    let mut output = open();
+
+    for msg in rx {
+        match msg {
+            Msg::StreamFailed => output = None,
+            Msg::Play { name, volume } => {
+                if output.is_none() {
+                    output = open();
+                }
+                if let Some(output) = &output {
+                    output.play(&name, volume);
+                }
+            }
+        }
+    }
+}
+
+struct Output {
+    _stream: cpal::Stream,
+    voice_tx: Sender<PlayCmd>,
+    library: HashMap<String, Arc<Vec<f32>>>, // resampled to the device rate
+}
+
+impl Output {
+    fn open(sounds: &HashMap<String, Sound>, failed_tx: Sender<Msg>) -> Result<Self, Box<dyn std::error::Error>> {
         let host = cpal::default_host();
-        let device = host.default_output_device().expect("No default audio output device");
-        let supported = device.default_output_config().expect("No default output config");
+        let device = host.default_output_device().ok_or("no default output device")?;
+        let supported = device.default_output_config()?;
         let sample_format = supported.sample_format();
         let channels = supported.channels() as usize;
         let device_rate = supported.sample_rate();
@@ -149,59 +242,58 @@ impl SfxPlayer {
             buffer_size,
         };
 
-        let mut library = include_sfx!(device_rate,
-            "mute"              => "../../static/sfx/mute.wav",
-            "unmute"            => "../../static/sfx/unmute.wav",
-            "deafen"            => "../../static/sfx/deafen.wav",
-            "undeafen"          => "../../static/sfx/undeafen.wav",
-            "server_join"       => "../../static/sfx/server_join.wav",
-            "server_disconnect" => "../../static/sfx/server_disconnect.wav",
-            "user_join"         => "../../static/sfx/user_join.wav",
-            "user_leave"        => "../../static/sfx/user_leave.wav",
-            "new_notif"         => "../../static/sfx/new_notif.wav",
-        );
+        let library = sounds
+            .iter()
+            .map(|(name, sound)| (name.clone(), Arc::new(resample(sound, device_rate))))
+            .collect();
 
-        // Apply user SFX overrides from settings
-        let settings = etch_core::settings::load(data_dir);
-        for (name, path) in &settings.sfx_paths {
-            match std::fs::read(path) {
-                Ok(bytes) => {
-                    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        load_wav(&bytes, device_rate)
-                    })) {
-                        Ok(samples) => {
-                            log::info!("[sfx] Loaded custom SFX '{name}' from {path}");
-                            library.insert(name.clone(), Arc::new(samples));
-                        }
-                        Err(_) => log::warn!("[sfx] Invalid WAV for '{name}' at {path}, using default"),
-                    }
-                }
-                Err(e) => log::warn!("[sfx] Failed to read custom SFX '{name}' from {path}: {e}"),
-            }
-        }
+        let (voice_tx, voice_rx) = mpsc::channel();
+        let stream = build_output_stream(
+            &device, config, sample_format, channels, voice_rx, error_handler(failed_tx),
+        )?;
+        stream.play()?;
 
-        let (play_tx, play_rx) = std::sync::mpsc::channel::<PlayCmd>();
-
-        // Mix directly in the cpal callback — no ring buffer, no timing issues
-        let stream = build_output_stream(&device, &config, sample_format, channels, play_rx);
-        stream.play().expect("Failed to start SFX output stream");
-
-        // Leak the stream so it lives for the entire app lifetime
-        // (SfxPlayer can't hold it because cpal::Stream isn't Sync)
-        Box::leak(Box::new(stream));
-
-        Self { library, play_tx }
+        Ok(Self { _stream: stream, voice_tx, library })
     }
 
-    pub fn play(&self, name: &str, volume: f32) {
-        if let Some(samples) = self.library.get(name) {
-            let _ = self.play_tx.send(PlayCmd {
-                samples: Arc::clone(samples),
-                volume: volume.clamp(0.0, 1.0),
-            });
-        } else {
-            log::warn!("[sfx] Unknown sound: {name}");
+    fn play(&self, name: &str, volume: f32) {
+        match self.library.get(name) {
+            Some(samples) => {
+                let _ = self.voice_tx.send(PlayCmd { samples: Arc::clone(samples), volume });
+            }
+            None => log::warn!("[sfx] Unknown sound: {name}"),
         }
+    }
+}
+
+/// cpal keeps calling this for as long as a failed stream exists, so it reports once and
+/// leaves dropping the stream to the SFX thread.
+fn error_handler(failed_tx: Sender<Msg>) -> impl FnMut(cpal::Error) + Send + 'static {
+    let mut failed = false;
+    let mut xrun_window = Instant::now();
+    let mut xruns = 0;
+
+    move |err| {
+        if failed {
+            return;
+        }
+        match err.kind() {
+            ErrorKind::DeviceChanged | ErrorKind::RealtimeDenied => return,
+            ErrorKind::Xrun => {
+                if xrun_window.elapsed() >= Duration::from_secs(1) {
+                    xrun_window = Instant::now();
+                    xruns = 0;
+                }
+                xruns += 1;
+                if xruns < MAX_XRUNS_PER_SEC {
+                    return;
+                }
+            }
+            _ => {}
+        }
+        failed = true;
+        log::error!("[sfx] Audio output failed: {err}");
+        let _ = failed_tx.send(Msg::StreamFailed);
     }
 }
 
@@ -211,11 +303,12 @@ impl SfxPlayer {
 
 fn build_output_stream(
     device: &cpal::Device,
-    config: &cpal::StreamConfig,
+    config: cpal::StreamConfig,
     sample_format: SampleFormat,
     channels: usize,
-    play_rx: std::sync::mpsc::Receiver<PlayCmd>,
-) -> cpal::Stream {
+    voice_rx: Receiver<PlayCmd>,
+    on_error: impl FnMut(cpal::Error) + Send + 'static,
+) -> Result<cpal::Stream, Box<dyn std::error::Error>> {
     // Mixing is done inside the callback: drain new play commands, sum active
     // voices, write stereo to device channels.  This avoids ring-buffer timing
     // issues entirely — the callback fires at exactly the device sample rate.
@@ -228,7 +321,7 @@ fn build_output_stream(
                 config,
                 move |data: &mut [$t], _: &cpal::OutputCallbackInfo| {
                     // Pick up any new play commands
-                    while let Ok(cmd) = play_rx.try_recv() {
+                    while let Ok(cmd) = voice_rx.try_recv() {
                         voices.push(ActiveVoice {
                             samples: cmd.samples,
                             position: 0,
@@ -269,13 +362,13 @@ fn build_output_stream(
 
                     voices.retain(|v| v.position + 1 < v.samples.len());
                 },
-                |err| log::error!("[sfx] Audio output error: {}", err),
+                on_error,
                 None,
-            ).expect("Failed to build SFX output stream")
+            )?
         }};
     }
 
-    match sample_format {
+    Ok(match sample_format {
         SampleFormat::F32 => build!(f32, |s| s),
         SampleFormat::I16 => build!(i16, |s: f32|
             (s * i16::MAX as f32).clamp(i16::MIN as f32, i16::MAX as f32) as i16),
@@ -283,6 +376,6 @@ fn build_output_stream(
             (s * i32::MAX as f32).clamp(i32::MIN as f32, i32::MAX as f32) as i32),
         SampleFormat::U16 => build!(u16, |s: f32|
             ((s + 1.0) * i16::MAX as f32).clamp(0.0, u16::MAX as f32) as u16),
-        fmt => panic!("Unsupported SFX output sample format: {fmt:?}"),
-    }
+        fmt => return Err(format!("unsupported output sample format {fmt:?}").into()),
+    })
 }
